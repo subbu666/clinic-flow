@@ -96,6 +96,19 @@ export const appointmentService = {
     return data.data;
   },
 
+  async getDoctorStats(): Promise<{
+    todayCount: number;
+    pendingCount: number;
+    confirmedCount: number;
+    completedCount: number;
+    noShowCount: number;
+    noShowRate: number;
+    totalCount: number;
+  }> {
+    const { data } = await api.get("/appointments/stats");
+    return data.data;
+  },
+
   /**
    * GET /appointments/all
    * Returns ALL appointments for a doctor (doctor role only).

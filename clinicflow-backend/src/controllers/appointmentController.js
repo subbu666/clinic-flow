@@ -1,22 +1,55 @@
+const mongoose = require("mongoose");
 const Appointment = require("../models/Appointment");
 const User = require("../models/User");
 const { isValidObjectId, generateTimeSlots } = require("../utils/validators");
 
 /**
- * @desc   Get list of all doctors
- * @route  GET /api/doctors
+ * @desc   Get list of all doctors with optional filters
+ * @route  GET /api/doctors?specialty=&city=&search=
  * @access Private
  */
 const getDoctors = async (req, res, next) => {
   try {
-    const doctors = await User.find({ role: "DOCTOR" })
+    const { specialty, city, search } = req.query;
+
+    const query = { role: "DOCTOR" };
+
+    if (specialty) {
+      query.specialty = { $regex: new RegExp(`^${specialty}$`, "i") };
+    }
+
+    if (city) {
+      query.city = { $regex: new RegExp(`^${city}$`, "i") };
+    }
+
+    if (search) {
+      query.$or = [
+        { name: { $regex: search, $options: "i" } },
+        { specialty: { $regex: search, $options: "i" } },
+      ];
+    }
+
+    const doctors = await User.find(query)
       .select("-password")
       .sort({ name: 1 });
 
+    // Normalise _id → id so the frontend Doctor type works correctly
+    const data = doctors.map((d) => ({
+      id: d._id.toString(),
+      name: d.name,
+      email: d.email,
+      specialty: d.specialty ?? null,
+      city: d.city ?? null,
+      experience: d.experience ?? null,
+      fee: d.fee ?? null,
+      rating: d.rating ?? null,
+      clinics: d.clinics,
+    }));
+
     return res.status(200).json({
       success: true,
-      count: doctors.length,
-      data: doctors,
+      count: data.length,
+      data,
     });
   } catch (error) {
     next(error);
@@ -25,11 +58,11 @@ const getDoctors = async (req, res, next) => {
 
 /**
  * @desc   Get available time slots for a specific doctor on a date
- * @route  GET /api/doctors/:id/slots
+ * @route  GET /api/doctors/:id/slots?date=YYYY-MM-DD
  * @access Private
  *
- * Returns available 30-minute slots from 9 AM to 5 PM
- * Excludes slots that are already booked for the given date
+ * Returns available 30-minute slots from 9 AM to 5 PM,
+ * excluding slots already booked for the given date.
  */
 const getDoctorSlots = async (req, res, next) => {
   try {
@@ -50,7 +83,6 @@ const getDoctorSlots = async (req, res, next) => {
       });
     }
 
-    // Verify doctor exists
     const doctor = await User.findOne({ _id: id, role: "DOCTOR" });
     if (!doctor) {
       return res.status(404).json({
@@ -59,7 +91,6 @@ const getDoctorSlots = async (req, res, next) => {
       });
     }
 
-    // Parse date and create start/end of day
     const queryDate = new Date(date);
     if (isNaN(queryDate.getTime())) {
       return res.status(400).json({
@@ -70,11 +101,9 @@ const getDoctorSlots = async (req, res, next) => {
 
     const startOfDay = new Date(queryDate);
     startOfDay.setHours(0, 0, 0, 0);
-
     const endOfDay = new Date(queryDate);
     endOfDay.setHours(23, 59, 59, 999);
 
-    // Find all confirmed appointments for this doctor on this date
     const bookedAppointments = await Appointment.find({
       doctorId: id,
       date: { $gte: startOfDay, $lte: endOfDay },
@@ -82,8 +111,6 @@ const getDoctorSlots = async (req, res, next) => {
     }).select("slot");
 
     const bookedSlots = bookedAppointments.map((appt) => appt.slot);
-
-    // Generate available slots
     const availableSlots = generateTimeSlots(queryDate, bookedSlots);
 
     return res.status(200).json({
@@ -103,7 +130,7 @@ const getDoctorSlots = async (req, res, next) => {
 /**
  * @desc   Book a new appointment
  * @route  POST /api/appointments
- * @access Private (Patients)
+ * @access Private (PATIENT only)
  *
  * Body: { doctorId, date, slot, reason }
  */
@@ -113,7 +140,6 @@ const createAppointment = async (req, res, next) => {
     const patientId = req.user.id;
     const patientName = req.user.name;
 
-    // Validate required fields
     if (!doctorId || !date || !slot || !reason) {
       return res.status(400).json({
         success: false,
@@ -128,7 +154,6 @@ const createAppointment = async (req, res, next) => {
       });
     }
 
-    // Verify doctor exists
     const doctor = await User.findOne({ _id: doctorId, role: "DOCTOR" });
     if (!doctor) {
       return res.status(404).json({
@@ -137,7 +162,6 @@ const createAppointment = async (req, res, next) => {
       });
     }
 
-    // Parse and validate date
     const appointmentDate = new Date(date);
     if (isNaN(appointmentDate.getTime())) {
       return res.status(400).json({
@@ -146,7 +170,6 @@ const createAppointment = async (req, res, next) => {
       });
     }
 
-    // Prevent booking past dates
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     if (appointmentDate < today) {
@@ -156,7 +179,6 @@ const createAppointment = async (req, res, next) => {
       });
     }
 
-    // Prevent booking more than 90 days in advance
     const maxDate = new Date();
     maxDate.setDate(maxDate.getDate() + 90);
     if (appointmentDate > maxDate) {
@@ -166,7 +188,6 @@ const createAppointment = async (req, res, next) => {
       });
     }
 
-    // Check if slot is already booked (double-booking prevention)
     const startOfDay = new Date(appointmentDate);
     startOfDay.setHours(0, 0, 0, 0);
     const endOfDay = new Date(appointmentDate);
@@ -182,11 +203,11 @@ const createAppointment = async (req, res, next) => {
     if (existingAppointment) {
       return res.status(409).json({
         success: false,
-        message: "This time slot is already booked. Please select another slot.",
+        message:
+          "This time slot is already booked. Please select another slot.",
       });
     }
 
-    // Check if patient already has an appointment at this slot with any doctor
     const patientConflict = await Appointment.findOne({
       patientId,
       date: { $gte: startOfDay, $lte: endOfDay },
@@ -201,7 +222,6 @@ const createAppointment = async (req, res, next) => {
       });
     }
 
-    // Create appointment
     const appointment = await Appointment.create({
       doctorId,
       patientId,
@@ -213,14 +233,14 @@ const createAppointment = async (req, res, next) => {
       status: "PENDING",
     });
 
-    const populatedAppointment = await Appointment.findById(appointment._id)
-      .populate("doctorId", "name email role clinics")
+    const populated = await Appointment.findById(appointment._id)
+      .populate("doctorId", "name email role clinics specialty city")
       .populate("patientId", "name email");
 
     return res.status(201).json({
       success: true,
       message: "Appointment booked successfully",
-      data: populatedAppointment,
+      data: populated,
     });
   } catch (error) {
     next(error);
@@ -232,27 +252,21 @@ const createAppointment = async (req, res, next) => {
  * @route  GET /api/appointments
  * @access Private
  *
- * Patients see their own appointments
- * Doctors see appointments assigned to them
+ * Patients see their own; doctors see appointments assigned to them.
+ * Supports optional filters: status, fromDate, toDate
  */
 const getMyAppointments = async (req, res, next) => {
   try {
     const userId = req.user.id;
     const userRole = req.user.role;
 
-    let query = {};
-    if (userRole === "DOCTOR") {
-      query.doctorId = userId;
-    } else {
-      query.patientId = userId;
-    }
+    const query =
+      userRole === "DOCTOR" ? { doctorId: userId } : { patientId: userId };
 
-    // Optional status filter
     if (req.query.status) {
       query.status = req.query.status.toUpperCase();
     }
 
-    // Optional date range filter
     if (req.query.fromDate && req.query.toDate) {
       query.date = {
         $gte: new Date(req.query.fromDate),
@@ -265,7 +279,7 @@ const getMyAppointments = async (req, res, next) => {
     }
 
     const appointments = await Appointment.find(query)
-      .populate("doctorId", "name email clinics")
+      .populate("doctorId", "name email clinics specialty city")
       .populate("patientId", "name email")
       .sort({ date: -1, slot: 1 });
 
@@ -280,14 +294,15 @@ const getMyAppointments = async (req, res, next) => {
 };
 
 /**
- * @desc   Get all appointments (Doctor/Admin only)
+ * @desc   Get all appointments (doctor-scoped or admin view)
  * @route  GET /api/appointments/all
- * @access Private (Doctors)
+ * @access Private (DOCTOR only)
+ *
+ * Supports optional filters: status, doctorId, patientId, date
  */
 const getAllAppointments = async (req, res, next) => {
   try {
-    // Optional filters
-    let query = {};
+    const query = {};
 
     if (req.query.status) {
       query.status = req.query.status.toUpperCase();
@@ -311,7 +326,7 @@ const getAllAppointments = async (req, res, next) => {
     }
 
     const appointments = await Appointment.find(query)
-      .populate("doctorId", "name email clinics")
+      .populate("doctorId", "name email clinics specialty city")
       .populate("patientId", "name email")
       .sort({ date: -1, slot: 1 });
 
@@ -326,11 +341,89 @@ const getAllAppointments = async (req, res, next) => {
 };
 
 /**
+ * @desc   Get dashboard stats for the authenticated doctor
+ * @route  GET /api/appointments/stats
+ * @access Private (DOCTOR only)
+ *
+ * Returns aggregate counts in a single DB round-trip:
+ *   todayCount, pendingCount, confirmedCount, completedCount,
+ *   noShowCount, noShowRate (%), totalCount
+ */
+const getDoctorStats = async (req, res, next) => {
+  try {
+    const doctorId = new mongoose.Types.ObjectId(req.user.id);
+
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    const endOfDay = new Date();
+    endOfDay.setHours(23, 59, 59, 999);
+
+    const [result] = await Appointment.aggregate([
+      { $match: { doctorId } },
+      {
+        $group: {
+          _id: null,
+          total: { $sum: 1 },
+          today: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $gte: ["$date", startOfDay] },
+                    { $lte: ["$date", endOfDay] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+          pending: { $sum: { $cond: [{ $eq: ["$status", "PENDING"] }, 1, 0] } },
+          confirmed: {
+            $sum: { $cond: [{ $eq: ["$status", "CONFIRMED"] }, 1, 0] },
+          },
+          completed: {
+            $sum: { $cond: [{ $eq: ["$status", "COMPLETED"] }, 1, 0] },
+          },
+          noShow: { $sum: { $cond: [{ $eq: ["$status", "NO_SHOW"] }, 1, 0] } },
+        },
+      },
+    ]);
+
+    const s = result ?? {
+      total: 0,
+      today: 0,
+      pending: 0,
+      confirmed: 0,
+      completed: 0,
+      noShow: 0,
+    };
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        todayCount: s.today,
+        pendingCount: s.pending,
+        confirmedCount: s.confirmed,
+        completedCount: s.completed,
+        noShowCount: s.noShow,
+        totalCount: s.total,
+        noShowRate: s.total > 0 ? Math.round((s.noShow / s.total) * 100) : 0,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
  * @desc   Update appointment status
  * @route  PATCH /api/appointments/:id/status
- * @access Private (Doctors for their appointments; Patients for their own)
+ * @access Private
  *
- * Valid status transitions based on role
+ * Doctors:  PENDING → CONFIRMED | REJECTED
+ *           CONFIRMED → COMPLETED | NO_SHOW | REJECTED
+ * Patients: PENDING → REJECTED (cancel only)
  */
 const updateAppointmentStatus = async (req, res, next) => {
   try {
@@ -346,7 +439,13 @@ const updateAppointmentStatus = async (req, res, next) => {
       });
     }
 
-    const validStatuses = ["PENDING", "CONFIRMED", "COMPLETED", "NO_SHOW", "REJECTED"];
+    const validStatuses = [
+      "PENDING",
+      "CONFIRMED",
+      "COMPLETED",
+      "NO_SHOW",
+      "REJECTED",
+    ];
     if (!status || !validStatuses.includes(status.toUpperCase())) {
       return res.status(400).json({
         success: false,
@@ -354,9 +453,7 @@ const updateAppointmentStatus = async (req, res, next) => {
       });
     }
 
-    // Find the appointment
     const appointment = await Appointment.findById(id);
-
     if (!appointment) {
       return res.status(404).json({
         success: false,
@@ -364,9 +461,10 @@ const updateAppointmentStatus = async (req, res, next) => {
       });
     }
 
-    // Authorization check
-    const isDoctor = userRole === "DOCTOR" && appointment.doctorId.toString() === userId;
-    const isPatient = userRole === "PATIENT" && appointment.patientId.toString() === userId;
+    const isDoctor =
+      userRole === "DOCTOR" && appointment.doctorId.toString() === userId;
+    const isPatient =
+      userRole === "PATIENT" && appointment.patientId.toString() === userId;
 
     if (!isDoctor && !isPatient) {
       return res.status(403).json({
@@ -375,7 +473,6 @@ const updateAppointmentStatus = async (req, res, next) => {
       });
     }
 
-    // Patients can only cancel (REJECTED) their own pending appointments
     if (isPatient && status.toUpperCase() !== "REJECTED") {
       return res.status(403).json({
         success: false,
@@ -390,18 +487,17 @@ const updateAppointmentStatus = async (req, res, next) => {
       });
     }
 
-    // Update status
     appointment.status = status.toUpperCase();
     await appointment.save();
 
-    const updatedAppointment = await Appointment.findById(id)
-      .populate("doctorId", "name email clinics")
+    const updated = await Appointment.findById(id)
+      .populate("doctorId", "name email clinics specialty city")
       .populate("patientId", "name email");
 
     return res.status(200).json({
       success: true,
       message: `Appointment status updated to ${status.toUpperCase()}`,
-      data: updatedAppointment,
+      data: updated,
     });
   } catch (error) {
     next(error);
@@ -427,7 +523,6 @@ const deleteAppointment = async (req, res, next) => {
     }
 
     const appointment = await Appointment.findById(id);
-
     if (!appointment) {
       return res.status(404).json({
         success: false,
@@ -435,7 +530,6 @@ const deleteAppointment = async (req, res, next) => {
       });
     }
 
-    // Only allow deletion by the patient who booked or the assigned doctor
     const canDelete =
       (userRole === "PATIENT" && appointment.patientId.toString() === userId) ||
       (userRole === "DOCTOR" && appointment.doctorId.toString() === userId);
@@ -464,6 +558,7 @@ module.exports = {
   createAppointment,
   getMyAppointments,
   getAllAppointments,
+  getDoctorStats,
   updateAppointmentStatus,
   deleteAppointment,
 };
